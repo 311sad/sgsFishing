@@ -9,16 +9,24 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
 import json
 import math
 import os
 import random
+import re
 import subprocess
 import threading
 import time
 from enum import Enum
 from pathlib import Path
 from typing import Callable
+
+if os.name == 'nt':
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
 
 import cv2
 import numpy as np
@@ -58,7 +66,11 @@ class WindowsHighResTimer:
 
 def locate_mumu_sdk(install_dir: str | Path) -> tuple[Path | None, Path | None]:
     """定位 external_renderer_ipc.dll 与 MuMuManager.exe，兼容 MuMu Nx（Android 12/15）与旧版 MuMu 12。"""
+    if not install_dir:
+        return None, None
     root = Path(install_dir)
+    if not root.exists():
+        return None, None
     dll_candidates: list[Path] = [
         root / 'nx_main' / 'sdk' / 'external_renderer_ipc.dll',
     ]
@@ -71,15 +83,325 @@ def locate_mumu_sdk(install_dir: str | Path) -> tuple[Path | None, Path | None]:
     dll_candidates.extend([
         root / 'shell' / 'sdk' / 'external_renderer_ipc.dll',
         root / 'shell' / 'external_renderer_ipc.dll',
+        root / 'sdk' / 'external_renderer_ipc.dll',
     ])
 
     mgr_candidates = [
         root / 'nx_main' / 'MuMuManager.exe',
         root / 'shell' / 'MuMuManager.exe',
+        root / 'MuMuManager.exe',
     ]
     dll = next((p for p in dll_candidates if p.is_file()), None)
     mgr = next((p for p in mgr_candidates if p.is_file()), None)
     return dll, mgr
+
+
+@dataclass
+class MuMuDiscoveryResult:
+    install_dir: Path
+    dll_path: Path
+    manager_path: Path | None
+    source: str
+    access_denied_hint: bool = False
+
+
+_MUMU_PROCESS_PRIORITY = (
+    'mumunxdevice.exe',
+    'mumuplayer.exe',
+    'mumunxmain.exe',
+    'mumunxservice.exe',
+    'nemuplayer.exe',
+)
+
+_COMMON_RELATIVE_DIRS = (
+    r'Program Files\Netease\MuMu',
+    r'Program Files\Netease\MuMuPlayer-12.0',
+    r'Program Files\Netease\MuMuPlayerGlobal-12.0',
+    r'Program Files (x86)\Netease\MuMu',
+    r'Program Files (x86)\Netease\MuMuPlayer-12.0',
+    r'Netease\MuMu',
+    r'Netease\MuMuPlayer-12.0',
+    r'MuMu',
+    r'MuMuPlayer-12.0',
+)
+
+
+def is_windows_admin() -> bool:
+    if os.name != 'nt':
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _clean_path_text(raw: str) -> str:
+    text = str(raw or '').strip().strip('"').strip("'")
+    if not text:
+        return ''
+    # 兼容注册表 DisplayIcon/UninstallString 中附带 ",0" 或命令行参数的情况
+    if '.exe' in text.lower() or '.ico' in text.lower():
+        m = re.search(r'([A-Za-z]:\\[^"]*?\.(?:exe|ico|dll|lnk))', text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+    if ',' in text and not Path(text).exists():
+        text = text.split(',', 1)[0].strip().strip('"')
+    return text
+
+
+def _resolve_windows_shortcut(lnk_path: Path) -> Path | None:
+    if os.name != 'nt' or lnk_path.suffix.lower() != '.lnk' or not lnk_path.is_file():
+        return None
+    try:
+        escaped = str(lnk_path).replace("'", "''")
+        out = subprocess.check_output(
+            [
+                'powershell',
+                '-NoProfile',
+                '-Command',
+                f"(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}').TargetPath",
+            ],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        ).decode('utf-8', errors='ignore').strip()
+        if out:
+            return Path(out)
+    except Exception:
+        pass
+    return None
+
+
+def resolve_mumu_root(path_or_file: str | Path) -> tuple[Path, Path, Path | None] | None:
+    """从目录、可执行文件或快捷方式向上回溯，优先命中同时含 DLL 与 MuMuManager 的根目录。"""
+    cleaned = _clean_path_text(str(path_or_file))
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    if p.suffix.lower() == '.lnk':
+        target = _resolve_windows_shortcut(p)
+        if target is None:
+            return None
+        p = target
+    if not p.exists():
+        return None
+    start = p if p.is_dir() else p.parent
+
+    candidates = [start]
+    cur = start
+    for _ in range(5):
+        parent = cur.parent
+        if parent == cur:
+            break
+        candidates.append(parent)
+        cur = parent
+
+    best_dll_only: tuple[Path, Path, Path | None] | None = None
+    for cand in candidates:
+        dll, mgr = locate_mumu_sdk(cand)
+        if dll is not None and mgr is not None:
+            return cand, dll, mgr
+        if dll is not None and best_dll_only is None:
+            best_dll_only = (cand, dll, None)
+    return best_dll_only
+
+
+def find_running_mumu_processes() -> tuple[list[tuple[str, Path]], bool]:
+    """通过 Win32 Toolhelp32 + QueryFullProcessImageNameW 枚举正在运行的 MuMu 进程路径。"""
+    if os.name != 'nt':
+        return [], False
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD),
+            ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD),
+            ('th32DefaultHeapID', ctypes.c_size_t),
+            ('th32ModuleID', wintypes.DWORD),
+            ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD),
+            ('pcPriClassBase', wintypes.LONG),
+            ('dwFlags', wintypes.DWORD),
+            ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return [], False
+
+    priority_map = {name: i for i, name in enumerate(_MUMU_PROCESS_PRIORITY)}
+    found: list[tuple[int, str, Path]] = []
+    access_denied = False
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            exe_name = entry.szExeFile
+            low = exe_name.lower()
+            if low in priority_map:
+                hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID)
+                if hproc:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        size = wintypes.DWORD(len(buf))
+                        if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                            found.append((priority_map[low], exe_name, Path(buf.value)))
+                    finally:
+                        kernel32.CloseHandle(hproc)
+                elif ctypes.get_last_error() == 5:
+                    access_denied = True
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    found.sort(key=lambda item: item[0])
+    dedup: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for _, name, exe_path in found:
+        key = str(exe_path).lower()
+        if key not in seen:
+            seen.add(key)
+            dedup.append((name, exe_path))
+    return dedup, access_denied
+
+
+def find_mumu_paths_from_registry() -> list[Path]:
+    """从 Windows 卸载注册表中读取 MuMu 安装路径候选。"""
+    if os.name != 'nt' or winreg is None:
+        return []
+    roots = (
+        (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'),
+        (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'),
+        (winreg.HKEY_CURRENT_USER, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'),
+    )
+    out: list[Path] = []
+    seen: set[str] = set()
+    for hive, sub_path in roots:
+        try:
+            key = winreg.OpenKey(hive, sub_path)
+        except OSError:
+            continue
+        try:
+            count = winreg.QueryInfoKey(key)[0]
+            for idx in range(count):
+                try:
+                    sub_name = winreg.EnumKey(key, idx)
+                    sk = winreg.OpenKey(key, sub_name)
+                except OSError:
+                    continue
+                try:
+                    vals: dict[str, str] = {}
+                    for field in ('DisplayName', 'InstallLocation', 'DisplayIcon', 'UninstallString'):
+                        try:
+                            val, _ = winreg.QueryValueEx(sk, field)
+                            if isinstance(val, str) and val.strip():
+                                vals[field] = val.strip()
+                        except OSError:
+                            pass
+                    blob = f"{sub_name} {' '.join(vals.values())}".lower()
+                    if 'mumu' not in blob and 'nemu' not in blob:
+                        continue
+                    for field in ('InstallLocation', 'DisplayIcon', 'UninstallString'):
+                        raw = vals.get(field)
+                        if not raw:
+                            continue
+                        cleaned = _clean_path_text(raw)
+                        if cleaned:
+                            low = cleaned.lower()
+                            if low not in seen:
+                                seen.add(low)
+                                out.append(Path(cleaned))
+                finally:
+                    winreg.CloseKey(sk)
+        finally:
+            winreg.CloseKey(key)
+    return out
+
+
+def _list_fixed_drives() -> list[Path]:
+    if os.name != 'nt':
+        return []
+    DRIVE_FIXED = 3
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(256)
+    n = kernel32.GetLogicalDriveStringsW(len(buf), buf)
+    if n <= 0:
+        return [Path(f'{d}:\\') for d in ('C', 'D', 'E', 'F') if Path(f'{d}:\\').exists()]
+    drives = [s for s in buf.value[:n].split('\x00') if s]
+    return [Path(d) for d in drives if kernel32.GetDriveTypeW(d) == DRIVE_FIXED]
+
+
+def find_mumu_paths_from_common_dirs() -> list[Path]:
+    """扫描所有本地固定盘的常见 MuMu 安装目录。"""
+    hits: list[Path] = []
+    for drive in _list_fixed_drives():
+        for rel in _COMMON_RELATIVE_DIRS:
+            cand = drive / rel
+            if cand.is_dir():
+                hits.append(cand)
+    return hits
+
+
+def discover_mumu_install_dir(configured_dir: str | Path | None = None) -> MuMuDiscoveryResult | None:
+    """按优先级自动发现 MuMu 安装根目录：
+
+    1. 若配置了非 auto 的显式有效路径，优先尊重用户配置；
+    2. 匹配正在运行的 MuMu 进程路径（最准确，用户先开模拟器即刻命中）；
+    3. 查询 Windows 注册表卸载项；
+    4. 扫描本机固定盘常见安装目录。
+    """
+    cfg_text = str(configured_dir or '').strip()
+    is_auto = (not cfg_text) or (cfg_text.lower() == 'auto')
+    if not is_auto:
+        resolved = resolve_mumu_root(cfg_text)
+        if resolved is not None:
+            root, dll, mgr = resolved
+            return MuMuDiscoveryResult(root, dll, mgr, '配置文件指定')
+
+    proc_hits, access_denied = find_running_mumu_processes()
+    for exe_name, exe_path in proc_hits:
+        resolved = resolve_mumu_root(exe_path)
+        if resolved is not None:
+            root, dll, mgr = resolved
+            return MuMuDiscoveryResult(root, dll, mgr, f'运行中进程 ({exe_name})', access_denied)
+
+    for reg_path in find_mumu_paths_from_registry():
+        resolved = resolve_mumu_root(reg_path)
+        if resolved is not None:
+            root, dll, mgr = resolved
+            return MuMuDiscoveryResult(root, dll, mgr, '系统注册表', access_denied)
+
+    for common_path in find_mumu_paths_from_common_dirs():
+        resolved = resolve_mumu_root(common_path)
+        if resolved is not None:
+            root, dll, mgr = resolved
+            return MuMuDiscoveryResult(root, dll, mgr, '常见目录扫描', access_denied)
+
+    return None
 
 
 def query_mumu_instances(manager_path: Path | None) -> list[dict]:
@@ -105,6 +427,13 @@ def query_mumu_instances(manager_path: Path | None) -> list[dict]:
     except Exception:
         pass
     return []
+
+
+def list_running_mumu_instances(manager_path: Path | None) -> tuple[list[dict], list[dict]]:
+    """返回 (全部实例列表, 正在运行的实例列表)。"""
+    all_inst = query_mumu_instances(manager_path)
+    running = [it for it in all_inst if it.get('is_android_started')]
+    return all_inst, running
 
 
 class TouchController:
@@ -253,11 +582,14 @@ class MuMuClient:
 
     def connect(self) -> None:
         """建立 MuMu IPC 连接并探测分辨率，随后启动后台显存直采线程。"""
-        dll_path, mgr_path = locate_mumu_sdk(self.install_dir)
-        if dll_path is None:
+        discovered = discover_mumu_install_dir(self.install_dir)
+        if discovered is None:
             raise RuntimeError(
-                f'在 {self.install_dir} 下未找到 external_renderer_ipc.dll，请检查 config.yaml 中 mumu.install_dir'
+                f'未找到 MuMu 模拟器安装目录（当前配置: {self.install_dir}）。'
+                '请先打开 MuMu 模拟器，或在命令行中手动指定安装目录。'
             )
+        self.install_dir = discovered.install_dir
+        dll_path, mgr_path = discovered.dll_path, discovered.manager_path
         self.dll_path = dll_path
 
         # 若实例列表明确显示目标实例未启动，给出清晰提示

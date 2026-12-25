@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-25 — v0.1.5 MuMu 自动发现 + 交互式命令行 + Windows 成品打包
+
+### 新增
+- **MuMu 4 级自动发现链路 (`src/mumu.py`)**：
+  - 默认 `mumu.install_dir: 'auto'`，按「正在运行的 MuMu 进程（Win32 Toolhelp32 + `QueryFullProcessImageNameW`）→ Windows 卸载注册表 → 固定盘常见安装目录 → 手动输入/拖入路径」顺序自动定位 MuMu Nx / MuMu 12 安装根目录；
+  - 向上回溯时优先命中同时包含 `external_renderer_ipc.dll` 与 `MuMuManager.exe` 的根目录，并支持多开实例检测与管理员权限差异提示。
+- **用户友好交互式命令行控制台 (`main.py`, `src/hotkey.py`, `src/config.py`)**：
+  - 未启动 MuMu 时自动轮询等待，用户打开模拟器后即时匹配连接；多开时列出运行中实例编号供选；
+  - 新增 `[M]` 设置与模拟器切换菜单，支持热改最大竿数、控线上限、自动换饵、自动调参、全局空格热键、重扫切换实例、重置自学习参数并一键原子保存至 `config.yaml`；
+  - 默认完全隐藏 OpenCV 调试画窗与相关快捷键，仅开发者显式传入 `--debug` 参数时启用；打包版退出自动停顿防闪退。
+- **PyInstaller 免安装压缩包构建 (`build_release.py`, `requirements-build.txt`, `src/config.py`, `src/vision/common.py`)**：
+  - 分离只读打包资产目录（`sys._MEIPASS/assets`）与可写运行目录（`.exe` 同级目录存放 `config.yaml` 与 `adaptive_state.yaml`）；
+  - 新增 `build_release.py` 构建 `--onedir` 免安装目录并输出 `release/sgsFishing-v0.1.5-win64.zip`；
+  - 升级 `run.bat` 支持源码用户首次双击自动创建 `.venv` 并安装依赖。
+
 ## 2026-12-25 — v0.1.4 开源发布整理
 
 ### 变更

@@ -7,9 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.config import PROJECT_ROOT
+from src.config import APP_ROOT, ASSETS_ROOT
 
-ASSETS_DIR = PROJECT_ROOT / 'assets'
+ASSETS_DIR = ASSETS_ROOT if ASSETS_ROOT.is_dir() else (APP_ROOT / 'assets')
 
 
 def asset_path(name: str) -> Path:

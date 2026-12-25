@@ -7,10 +7,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.config import DEFAULT_COORDS, load_adaptive, load_config, save_adaptive
+from src.config import DEFAULT_COORDS, load_adaptive, load_config, save_adaptive, save_config
 from src.debug_view import annotate_frame
 from src.hotkey import HotkeyPoller
-from src.mumu import Direction, TouchController, locate_mumu_sdk
+from src.mumu import Direction, TouchController, discover_mumu_install_dir, locate_mumu_sdk, resolve_mumu_root
 from src.runner import is_force_frozen
 from src.vision.common import ASSETS_DIR, cv_imread
 from src.vision.hook import HookTracker, estimate_stop_y, read_gauge_detail
@@ -74,6 +74,46 @@ def test_locate_mumu_sdk_supports_nx15_and_local(tmp_path: Path) -> None:
     dll, mgr = locate_mumu_sdk(tmp_path)
     assert dll == fake_dll
     assert mgr is None
+
+    # 模拟从嵌套 MuMuNxDevice.exe 回溯到同时含 nx_main/MuMuManager.exe 的根目录
+    fake_exe = tmp_path / 'nx_device' / '15.0' / 'shell' / 'MuMuNxDevice.exe'
+    fake_exe.write_bytes(b'exe')
+    fake_main_dll = tmp_path / 'nx_main' / 'sdk' / 'external_renderer_ipc.dll'
+    fake_main_dll.parent.mkdir(parents=True)
+    fake_main_dll.write_bytes(b'dll')
+    fake_mgr = tmp_path / 'nx_main' / 'MuMuManager.exe'
+    fake_mgr.write_bytes(b'mgr')
+
+    resolved = resolve_mumu_root(f'"{fake_exe}"')
+    assert resolved is not None
+    root, r_dll, r_mgr = resolved
+    assert root == tmp_path
+    assert r_dll == fake_main_dll
+    assert r_mgr == fake_mgr
+
+    # 显式有效目录应被 discover_mumu_install_dir 直接识别
+    disc = discover_mumu_install_dir(tmp_path)
+    assert disc is not None
+    assert disc.install_dir == tmp_path
+    assert disc.source == '配置文件指定'
+
+
+def test_save_config_roundtrip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / 'config.yaml'
+    cfg = load_config(cfg_file, tmp_path / 'adaptive_state.yaml')
+    cfg.mumu.install_dir = 'auto'
+    cfg.fishing.max_casts = 25
+    cfg.fishing.tension_ceiling = 0.91
+    cfg.fishing.auto_switch_bait = False
+    cfg.hotkey.global_mode = True
+    save_config(cfg, cfg_file)
+
+    reloaded = load_config(cfg_file, tmp_path / 'adaptive_state.yaml')
+    assert reloaded.mumu.install_dir == 'auto'
+    assert reloaded.fishing.max_casts == 25
+    assert abs(reloaded.fishing.tension_ceiling - 0.91) < 1e-6
+    assert reloaded.fishing.auto_switch_bait is False
+    assert reloaded.hotkey.global_mode is True
 
 
 def test_touch_controller_scales_coordinates_and_qte() -> None:
@@ -329,6 +369,16 @@ def test_debug_annotate_and_hotkey_decoding() -> None:
     hk = HotkeyPoller(global_mode=False)
     assert hk.decode_cv_key(32) == 'toggle'
     assert hk.decode_cv_key(32) is None  # 去抖生效
+    assert hk.decode_cv_key(ord('m')) == 'menu'
     assert hk.decode_cv_key(0x780000) == 'debug'
     assert hk.decode_cv_key(0x790000) == 'shot'
     assert hk.decode_cv_key(27) == 'quit'
+
+    # 普通模式关闭调试快捷键后，不应触发 debug / shot，但保留 toggle / menu / quit
+    hk_user = HotkeyPoller(global_mode=False, allow_debug=False)
+    assert hk_user.decode_cv_key(0x780000) is None
+    assert hk_user.decode_cv_key(0x790000) is None
+    assert hk_user.decode_cv_key(ord('d')) is None
+    assert hk_user.decode_cv_key(ord('m')) == 'menu'
+    assert hk_user.decode_cv_key(32) == 'toggle'
+    assert hk_user.decode_cv_key(27) == 'quit'

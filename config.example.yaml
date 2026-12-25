@@ -1,9 +1,10 @@
-# 三国杀「阿超钓鱼」MuMu Nx 专版配置模板
-# 使用方式：复制本文件为 config.yaml，将 install_dir 改为你本机的 MuMu 安装目录即可
+# 三国杀「阿超钓鱼」MuMu 专版配置模板
+# 默认免配置即可使用（自动匹配运行中的 MuMu 模拟器）；如需自定义，可复制本文件为 config.yaml 或运行后按 M 键在菜单中保存
 mumu:
-  # MuMu 模拟器安装根目录（请按本机实际路径修改，例如 D:\Program Files\Netease\MuMu）
-  install_dir: 'C:\Program Files\Netease\MuMu'
-  # 单开默认实例索引为 0；多开可运行 run.bat --check 查看各实例编号
+  # 设为 'auto' 时按优先级自动发现：正在运行的 MuMu 进程 -> Windows 注册表 -> 盘符常见目录
+  # 也可手动填写固定根目录，例如 'D:\Program Files\Netease\MuMu'
+  install_dir: 'auto'
+  # 单开会自动匹配运行中的实例；多开时控制台会自动列出实例供选择，或在此指定默认首选编号
   instance_index: 0
   # 显存采集帧率（MuMu IPC 单帧 ~1ms，默认 30fps 兼顾低占用与红心精度，可按需调至 60）
   cap_fps: 30
@@ -40,9 +41,9 @@ hotkey:
   global_mode: false
 
 debug:
-  # 启动时是否自动打开 OpenCV 调试画窗（默认 false 纯命令行运行；运行中可随时按 F9 开关）
+  # 开发者排障选项：默认 false（普通用户隐藏，仅传 --debug 参数或手动设为 true 时启用 OpenCV 调试画窗）
   show_window: false
-  # 按 F10 抓拍画面的输出目录
+  # 调试模式下按 F10 抓拍画面的输出目录
   shot_dir: 'debug_shots'
 
 # 16:9 相对坐标（按 800x450 基准标定，任意 16:9 分辨率自动适配）

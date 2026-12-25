@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,10 +12,23 @@ from typing import Any
 
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / 'config.yaml'
-DEFAULT_EXAMPLE_CONFIG_PATH = PROJECT_ROOT / 'config.example.yaml'
-DEFAULT_ADAPTIVE_PATH = PROJECT_ROOT / 'adaptive_state.yaml'
+IS_FROZEN = bool(getattr(sys, 'frozen', False))
+BUNDLE_ROOT = (
+    Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent)).resolve()
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
+APP_ROOT = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
+PROJECT_ROOT = APP_ROOT
+ASSETS_ROOT = BUNDLE_ROOT / 'assets'
+
+DEFAULT_CONFIG_PATH = APP_ROOT / 'config.yaml'
+DEFAULT_EXAMPLE_CONFIG_PATH = (
+    APP_ROOT / 'config.example.yaml'
+    if (APP_ROOT / 'config.example.yaml').is_file()
+    else BUNDLE_ROOT / 'config.example.yaml'
+)
+DEFAULT_ADAPTIVE_PATH = APP_ROOT / 'adaptive_state.yaml'
 
 DEFAULT_COORDS: dict[str, Any] = {
     'cast': [0.8083, 0.8375],
@@ -41,7 +55,7 @@ DEFAULT_COORDS: dict[str, Any] = {
 
 @dataclass
 class MuMuConfig:
-    install_dir: str = r'C:\Program Files\Netease\MuMu'
+    install_dir: str = 'auto'
     instance_index: int = 0
     cap_fps: int = 30
     vision_width: int = 800
@@ -193,3 +207,50 @@ def load_config(
         coords=coords,
         adaptive=adaptive,
     )
+
+
+def save_config(cfg: AppConfig, path: Path | str = DEFAULT_CONFIG_PATH) -> Path:
+    """将当前配置原子写入 YAML 文件。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        'mumu': {
+            'install_dir': str(cfg.mumu.install_dir or 'auto'),
+            'instance_index': int(cfg.mumu.instance_index),
+            'cap_fps': int(cfg.mumu.cap_fps),
+            'vision_width': int(cfg.mumu.vision_width),
+        },
+        'fishing': {
+            'max_casts': int(cfg.fishing.max_casts),
+            'auto_tune': bool(cfg.fishing.auto_tune),
+            'tension_ceiling': round(float(cfg.fishing.tension_ceiling), 4),
+            'burst_force': round(float(cfg.fishing.burst_force), 4),
+            'fast_ramp': bool(cfg.fishing.fast_ramp),
+            'hook_offset_ms': round(float(cfg.fishing.hook_offset_ms), 2),
+            'hook_fallback_timeout': round(float(cfg.fishing.hook_fallback_timeout), 2),
+            'cast_wait': round(float(cfg.fishing.cast_wait), 2),
+            'auto_switch_bait': bool(cfg.fishing.auto_switch_bait),
+            'qte_conf': round(float(cfg.fishing.qte_conf), 3),
+            'save_unknown': bool(cfg.fishing.save_unknown),
+        },
+        'hotkey': {
+            'global_mode': bool(cfg.hotkey.global_mode),
+        },
+        'debug': {
+            'show_window': bool(cfg.debug.show_window),
+            'shot_dir': str(cfg.debug.shot_dir),
+        },
+        'coords': copy.deepcopy(cfg.coords),
+    }
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            'w', dir=str(p.parent), encoding='utf-8', delete=False, suffix='.tmp'
+        ) as fh:
+            tmp_name = fh.name
+            yaml.safe_dump(payload, fh, allow_unicode=True, sort_keys=False)
+        os.replace(tmp_name, p)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return p
