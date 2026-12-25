@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+"""MuMu Nx / MuMu 12 原生共享内存显存直采与后台 IPC 触控模块。
+
+仅依赖 Windows ctypes + external_renderer_ipc.dll，无需 ADB 轮询与视频编解码：
+- 单帧显存读取 ~1~2ms，无 H.264 压缩色偏，支持模拟器最小化后台挂机；
+- 触控通过 nemu_input_event_(finger_)touch_down/up 直接注入，不抢鼠标键盘；
+- 自动将视觉归一化分辨率（如 800x450）线性映射回物理渲染分辨率（如 1600x900）。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import random
+import subprocess
+import threading
+import time
+from enum import Enum
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+
+class Direction(Enum):
+    UP = (0, -1)
+    DOWN = (0, 1)
+    LEFT = (-1, 0)
+    RIGHT = (1, 0)
+
+
+class WindowsHighResTimer:
+    """将 Windows 系统定时精度提升至 1ms，确保提竿预约的 time.sleep(0.002) 真正达到毫秒级。"""
+
+    def __init__(self, period_ms: int = 1):
+        self._period = int(period_ms)
+        self._active = False
+
+    def __enter__(self) -> 'WindowsHighResTimer':
+        if os.name == 'nt':
+            try:
+                if ctypes.windll.winmm.timeBeginPeriod(self._period) == 0:
+                    self._active = True
+            except Exception:
+                self._active = False
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._active and os.name == 'nt':
+            try:
+                ctypes.windll.winmm.timeEndPeriod(self._period)
+            except Exception:
+                pass
+            self._active = False
+
+
+def locate_mumu_sdk(install_dir: str | Path) -> tuple[Path | None, Path | None]:
+    """定位 external_renderer_ipc.dll 与 MuMuManager.exe，兼容 MuMu Nx（Android 12/15）与旧版 MuMu 12。"""
+    root = Path(install_dir)
+    dll_candidates: list[Path] = [
+        root / 'nx_main' / 'sdk' / 'external_renderer_ipc.dll',
+    ]
+    nx_device = root / 'nx_device'
+    if nx_device.is_dir():
+        # 按版本目录倒序（如 15.0 优先于 12.0）
+        for ver_dir in sorted(nx_device.iterdir(), key=lambda p: p.name, reverse=True):
+            if ver_dir.is_dir():
+                dll_candidates.append(ver_dir / 'shell' / 'sdk' / 'external_renderer_ipc.dll')
+    dll_candidates.extend([
+        root / 'shell' / 'sdk' / 'external_renderer_ipc.dll',
+        root / 'shell' / 'external_renderer_ipc.dll',
+    ])
+
+    mgr_candidates = [
+        root / 'nx_main' / 'MuMuManager.exe',
+        root / 'shell' / 'MuMuManager.exe',
+    ]
+    dll = next((p for p in dll_candidates if p.is_file()), None)
+    mgr = next((p for p in mgr_candidates if p.is_file()), None)
+    return dll, mgr
+
+
+def query_mumu_instances(manager_path: Path | None) -> list[dict]:
+    """调用 MuMuManager.exe info -v all 查询实例状态列表。"""
+    if manager_path is None or not manager_path.is_file():
+        return []
+    try:
+        out = subprocess.check_output(
+            [str(manager_path), 'info', '-v', 'all'],
+            timeout=4,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000 if os.name == 'nt' else 0,
+        ).decode('utf-8', errors='ignore').strip()
+        if not out:
+            return []
+        data = json.loads(out)
+        if isinstance(data, dict):
+            if 'index' in data:
+                return [data]
+            return [v for v in data.values() if isinstance(v, dict)]
+        if isinstance(data, list):
+            return [v for v in data if isinstance(v, dict)]
+    except Exception:
+        pass
+    return []
+
+
+class TouchController:
+    """高层触控控制器（支持真实 MuMu IPC 底层或单元测试用 Mock 底层）。"""
+
+    def __init__(
+        self,
+        down_fn: Callable[[int, int, int], None],
+        up_fn: Callable[[int], None],
+        vision_res_fn: Callable[[], tuple[int, int]],
+        phys_res_fn: Callable[[], tuple[int, int]],
+        coords: dict,
+        default_jitter: int = 2,
+    ):
+        self._down = down_fn
+        self._up = up_fn
+        self._vision_res_fn = vision_res_fn
+        self._phys_res_fn = phys_res_fn
+        self.coords = coords
+        self.default_jitter = int(default_jitter)
+        self._lock = threading.Lock()
+
+    def _to_phys(self, vx: float, vy: float) -> tuple[int, int]:
+        sw, sh = self._vision_res_fn()
+        dw, dh = self._phys_res_fn()
+        if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0 or (sw == dw and sh == dh):
+            return int(round(vx)), int(round(vy))
+        return int(round(vx * dw / float(sw))), int(round(vy * dh / float(sh)))
+
+    def _rel_to_vision(self, rel_xy: list[float] | tuple[float, float]) -> tuple[float, float]:
+        sw, sh = self._vision_res_fn()
+        return rel_xy[0] * sw, rel_xy[1] * sh
+
+    def _apply_jitter(self, vx: float, vy: float, jitter: int) -> tuple[float, float]:
+        if jitter <= 0:
+            return vx, vy
+        return vx + random.randint(-jitter, jitter), vy + random.randint(-jitter, jitter)
+
+    def click_pixel(self, vx: float, vy: float, hold_sec: float = 0.02, touch_id: int = 1) -> None:
+        """点击视觉空间指定像素坐标（用于模板匹配中心，不加抖动）。"""
+        px, py = self._to_phys(vx, vy)
+        with self._lock:
+            self._down(px, py, touch_id)
+            if hold_sec > 0:
+                time.sleep(hold_sec)
+            self._up(touch_id)
+
+    def click_rel(
+        self,
+        rel_xy: list[float] | tuple[float, float],
+        hold_sec: float = 0.0,
+        jitter: int | None = None,
+        touch_id: int = 1,
+    ) -> None:
+        """点击相对坐标 [rx, ry]，带轻微随机抖动。"""
+        j = self.default_jitter if jitter is None else jitter
+        vx, vy = self._rel_to_vision(rel_xy)
+        vx, vy = self._apply_jitter(vx, vy, j)
+        self.click_pixel(vx, vy, hold_sec=hold_sec, touch_id=touch_id)
+
+    def drag_rel(
+        self,
+        rel_xy: list[float] | tuple[float, float],
+        direction: Direction,
+        distance_px: float,
+        step_length: int = 8,
+        step_delay: float = 0.008,
+        touch_id: int = 1,
+    ) -> None:
+        """从相对坐标起沿 direction 滑动 distance_px（视觉空间像素），附带 ±3° 随机偏角。"""
+        sx_v, sy_v = self._rel_to_vision(rel_xy)
+        dx, dy = direction.value
+        angle = math.radians(random.uniform(-3.0, 3.0))
+        move_x = distance_px * (dx * math.cos(angle) - dy * math.sin(angle))
+        move_y = distance_px * (dx * math.sin(angle) + dy * math.cos(angle))
+        ex_v, ey_v = sx_v + move_x, sy_v + move_y
+
+        sx, sy = self._to_phys(sx_v, sy_v)
+        ex, ey = self._to_phys(ex_v, ey_v)
+        sw, _ = self._vision_res_fn()
+        dw, _ = self._phys_res_fn()
+        scaled_step = max(4.0, step_length * (dw / float(max(1, sw))))
+        dist = math.hypot(ex - sx, ey - sy)
+        steps = max(4, min(20, int(dist / scaled_step)))
+
+        with self._lock:
+            self._down(sx, sy, touch_id)
+            for i in range(1, steps + 1):
+                t = i / steps
+                ix = int(round(sx + (ex - sx) * t))
+                iy = int(round(sy + (ey - sy) * t))
+                self._down(ix, iy, touch_id)
+                if step_delay > 0:
+                    time.sleep(step_delay)
+            self._up(touch_id)
+
+    def tap_qte_sequence(self, keys: list[str], hold_sec: float = 0.028, gap_sec: float = 0.14) -> None:
+        """依次按下 QTE 斩杀键序列（带 28ms 按压驻留，防 0ms 瞬点被手游吞键）。"""
+        qte_map = self.coords.get('qte_keys') or {}
+        for idx, key in enumerate(keys):
+            rel = qte_map.get(key)
+            if rel is None:
+                continue
+            self.click_rel(rel, hold_sec=hold_sec)
+            if idx + 1 < len(keys) and gap_sec > 0:
+                time.sleep(gap_sec)
+
+
+class MuMuClient:
+    """MuMu Nx / MuMu 12 原生 IPC 连接句柄（单实例显存直采 + 后台触控）。"""
+
+    default_hook_latency = 0.040
+
+    def __init__(
+        self,
+        install_dir: str | Path,
+        instance_index: int = 0,
+        cap_fps: int = 30,
+        vision_width: int = 800,
+        coords: dict | None = None,
+    ):
+        if os.name != 'nt':
+            raise RuntimeError('MuMu IPC 仅支持 Windows 平台')
+        self.install_dir = Path(install_dir)
+        self.instance_index = int(instance_index)
+        self.cap_fps = max(10, min(120, int(cap_fps)))
+        self.vision_width = max(640, int(vision_width))
+        self._coords = coords or {}
+
+        self._dll = None
+        self._cid = 0
+        self._did = 0
+        self._has_finger = False
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._callbacks: list[Callable[[np.ndarray, float], None]] = []
+        self._cb_lock = threading.Lock()
+
+        self.alive = False
+        self.phys_resolution: tuple[int, int] = (0, 0)
+        self.resolution: tuple[int, int] = (0, 0)
+        self.capture_ms: float = 0.0
+        self.fps: float = 0.0
+        self.touch: TouchController | None = None
+        self.dll_path: Path | None = None
+
+    def connect(self) -> None:
+        """建立 MuMu IPC 连接并探测分辨率，随后启动后台显存直采线程。"""
+        dll_path, mgr_path = locate_mumu_sdk(self.install_dir)
+        if dll_path is None:
+            raise RuntimeError(
+                f'在 {self.install_dir} 下未找到 external_renderer_ipc.dll，请检查 config.yaml 中 mumu.install_dir'
+            )
+        self.dll_path = dll_path
+
+        # 若实例列表明确显示目标实例未启动，给出清晰提示
+        instances = query_mumu_instances(mgr_path)
+        if instances:
+            running = [it for it in instances if it.get('is_android_started')]
+            if not running:
+                raise RuntimeError('未检测到运行中的 MuMu 模拟器实例，请先启动 MuMu 并进入三国杀钓鱼界面')
+            running_ids = {int(it.get('index', -1)) for it in running}
+            if self.instance_index not in running_ids and len(running) == 1:
+                self.instance_index = int(running[0].get('index', self.instance_index))
+
+        dll = ctypes.CDLL(str(dll_path))
+        dll.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
+        dll.nemu_connect.restype = ctypes.c_int
+        dll.nemu_disconnect.argtypes = [ctypes.c_int]
+        dll.nemu_capture_display.argtypes = [
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_void_p,
+        ]
+        dll.nemu_capture_display.restype = ctypes.c_int
+
+        self._has_finger = hasattr(dll, 'nemu_input_event_finger_touch_down')
+        if self._has_finger:
+            dll.nemu_input_event_finger_touch_down.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
+            dll.nemu_input_event_finger_touch_up.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        if hasattr(dll, 'nemu_input_event_touch_down'):
+            dll.nemu_input_event_touch_down.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
+            dll.nemu_input_event_touch_up.argtypes = [ctypes.c_int, ctypes.c_int]
+
+        # 按 MuMu Nx / 旧版 MuMu 12 兼容顺序尝试连接路径
+        connect_paths = [str(self.install_dir), str(dll_path.parent.parent)]
+        cid = 0
+        for candidate in connect_paths:
+            cid = int(dll.nemu_connect(candidate, self.instance_index))
+            if cid > 0:
+                break
+        if cid <= 0:
+            raise RuntimeError(
+                f'nemu_connect 失败（实例 #{self.instance_index}）。请确认 MuMu 模拟器已完全启动且运行权限一致。'
+            )
+
+        w, h = ctypes.c_int(0), ctypes.c_int(0)
+        ret = int(dll.nemu_capture_display(cid, self._did, 0, ctypes.byref(w), ctypes.byref(h), None))
+        if ret != 0 or w.value <= 0 or h.value <= 0:
+            dll.nemu_disconnect(cid)
+            raise RuntimeError(f'nemu_capture_display 探测画面失败 (ret={ret}, size={w.value}x{h.value})')
+
+        self._dll = dll
+        self._cid = cid
+        self.phys_resolution = (int(w.value), int(h.value))
+        self.resolution = self._compute_vision_resolution(self.phys_resolution)
+        self.alive = True
+        self.touch = TouchController(
+            down_fn=self._ipc_touch_down,
+            up_fn=self._ipc_touch_up,
+            vision_res_fn=lambda: self.resolution,
+            phys_res_fn=lambda: self.phys_resolution,
+            coords=self._coords,
+        )
+
+        self._running = True
+        self._thread = threading.Thread(target=self._capture_loop, name='mumu-ipc-cap', daemon=True)
+        self._thread.start()
+
+    def _compute_vision_resolution(self, phys: tuple[int, int]) -> tuple[int, int]:
+        pw, ph = phys
+        if pw > self.vision_width + 160:
+            vh = max(1, int(round(ph * self.vision_width / float(pw))))
+            return (self.vision_width, vh)
+        return (pw, ph)
+
+    def _ipc_touch_down(self, px: int, py: int, touch_id: int) -> None:
+        if self._dll is None or self._cid <= 0:
+            return
+        if self._has_finger:
+            self._dll.nemu_input_event_finger_touch_down(self._cid, self._did, int(touch_id), int(px), int(py))
+        else:
+            self._dll.nemu_input_event_touch_down(self._cid, self._did, int(px), int(py))
+
+    def _ipc_touch_up(self, touch_id: int) -> None:
+        if self._dll is None or self._cid <= 0:
+            return
+        if self._has_finger:
+            self._dll.nemu_input_event_finger_touch_up(self._cid, self._did, int(touch_id))
+        else:
+            self._dll.nemu_input_event_touch_up(self._cid, self._did)
+
+    def _capture_loop(self) -> None:
+        interval = 1.0 / self.cap_fps
+        w = ctypes.c_int(self.phys_resolution[0])
+        h = ctypes.c_int(self.phys_resolution[1])
+        buf_size = max(4, w.value * h.value * 4)
+        buf = (ctypes.c_ubyte * buf_size)()
+        next_t = time.perf_counter()
+        fps_t0 = next_t
+        fps_frames = 0
+        fail_streak = 0
+
+        while self._running:
+            t0 = time.perf_counter()
+            ret = int(
+                self._dll.nemu_capture_display(
+                    self._cid, self._did, buf_size, ctypes.byref(w), ctypes.byref(h), buf
+                )
+            )
+            if ret == 0 and w.value > 0 and h.value > 0:
+                fail_streak = 0
+                need = w.value * h.value * 4
+                if need != buf_size:
+                    buf_size = need
+                    buf = (ctypes.c_ubyte * buf_size)()
+                    continue
+                self.phys_resolution = (int(w.value), int(h.value))
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((h.value, w.value, 4))
+                # MuMu 渲染显存为倒置 RGBA，需要上下翻转并转 OpenCV BGR
+                bgr = cv2.cvtColor(np.flipud(arr), cv2.COLOR_RGBA2BGR)
+                target_res = self._compute_vision_resolution(self.phys_resolution)
+                if (bgr.shape[1], bgr.shape[0]) != target_res:
+                    bgr = cv2.resize(bgr, target_res, interpolation=cv2.INTER_AREA)
+                self.resolution = (bgr.shape[1], bgr.shape[0])
+
+                cap_t = time.perf_counter()
+                dt_ms = (cap_t - t0) * 1000.0
+                self.capture_ms = dt_ms if self.capture_ms == 0.0 else (0.8 * self.capture_ms + 0.2 * dt_ms)
+                fps_frames += 1
+                if cap_t - fps_t0 >= 1.0:
+                    self.fps = fps_frames / (cap_t - fps_t0)
+                    fps_t0 = cap_t
+                    fps_frames = 0
+
+                with self._cb_lock:
+                    cbs = list(self._callbacks)
+                for cb in cbs:
+                    try:
+                        cb(bgr, cap_t)
+                    except Exception:
+                        pass
+            else:
+                fail_streak += 1
+                if fail_streak >= 40:
+                    self.alive = False
+
+            next_t += interval
+            sleep_s = next_t - time.perf_counter()
+            if sleep_s > 0.001:
+                time.sleep(sleep_s)
+            else:
+                next_t = time.perf_counter()
+
+    def bind_callback(self, callback: Callable[[np.ndarray, float], None]) -> None:
+        with self._cb_lock:
+            if callback not in self._callbacks:
+                self._callbacks.append(callback)
+
+    def unbind_callback(self, callback: Callable[[np.ndarray, float], None]) -> None:
+        with self._cb_lock:
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+
+    def close(self) -> None:
+        self._running = False
+        self.alive = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        if self._dll is not None and self._cid > 0:
+            try:
+                self._dll.nemu_disconnect(self._cid)
+            except Exception:
+                pass
+            self._cid = 0

@@ -1,0 +1,67 @@
+# 三国杀「阿超钓鱼」MuMu Nx 专版配置模板
+# 使用方式：复制本文件为 config.yaml，将 install_dir 改为你本机的 MuMu 安装目录即可
+mumu:
+  # MuMu 模拟器安装根目录（请按本机实际路径修改，例如 D:\Program Files\Netease\MuMu）
+  install_dir: 'C:\Program Files\Netease\MuMu'
+  # 单开默认实例索引为 0；多开可运行 run.bat --check 查看各实例编号
+  instance_index: 0
+  # 显存采集帧率（MuMu IPC 单帧 ~1ms，默认 30fps 兼顾低占用与红心精度，可按需调至 60）
+  cap_fps: 30
+  # 视觉识别归一化宽度（高分屏如 1600x900 / 1920x1080 自动缩放到 800 宽，触控自动映射回物理分辨率）
+  vision_width: 800
+
+fishing:
+  # 最大钓鱼竿数（0 表示不限，直到手动暂停或无鱼/缺饵）
+  max_casts: 0
+  # 自动调参（跨竿微调张力上限与红心提竿提前量，持久化保存到 adaptive_state.yaml）
+  auto_tune: true
+  # 张力上限封顶目标（实测 0.93 贴近不断线效率上限；若低配掉帧偶发断线可调回 0.90~0.92）
+  tension_ceiling: 0.93
+  # 爆发点张力兜底值（优先自动识别张力条红色竖针）
+  burst_force: 0.80
+  # 开局低张力快速蓄力
+  fast_ramp: true
+  # 红心提竿手动微调（毫秒）：实测偏早填负值，偏晚填正值
+  hook_offset_ms: 0
+  # 未识别到提竿量条时的兜底延时（秒）
+  hook_fallback_timeout: 12.0
+  # 两竿之间的额外等待间隔（秒）
+  cast_wait: 1.0
+  # 鱼饵耗尽时自动切换列表中的第一种鱼饵
+  auto_switch_bait: true
+  # 斩杀 QTE 8 键模板匹配阈值（误按可按 0.05 调高）
+  qte_conf: 0.65
+  # 未知结算自动存图到 debug_shots/（便于排查）
+  save_unknown: false
+
+hotkey:
+  # 默认 false：仅在控制台或调试画窗聚焦时响应空格/快捷键，避免切窗口打字误触发
+  # 设为 true 则开启系统级全局热键（切到其他窗口也能按空格启停）
+  global_mode: false
+
+debug:
+  # 启动时是否自动打开 OpenCV 调试画窗（默认 false 纯命令行运行；运行中可随时按 F9 开关）
+  show_window: false
+  # 按 F10 抓拍画面的输出目录
+  shot_dir: 'debug_shots'
+
+# 16:9 相对坐标（按 800x450 基准标定，任意 16:9 分辨率自动适配）
+coords:
+  cast: [0.8083, 0.8375]         # 抛竿 / 开始钓鱼
+  reel: [0.8483, 0.8075]         # 收线 / 提竿
+  tension_tl: [0.3100, 0.0600]   # 张力条左上
+  tension_br: [0.6950, 0.1330]   # 张力条右下
+  burst_tl: [0.2900, 0.1400]     # 爆发进度条左上
+  burst_br: [0.7100, 0.1667]     # 爆发进度条右下
+  qte_tl: [0.1625, 0.1111]       # 斩杀 QTE 识别区左上
+  qte_br: [0.8375, 0.2889]       # 斩杀 QTE 识别区右下
+  swing_fallback: [0.1600, 0.7800]
+  qte_keys:
+    up: [0.1854, 0.6111]
+    down: [0.1854, 0.8479]
+    left: [0.1124, 0.7347]
+    right: [0.2584, 0.7347]
+    feng: [0.8090, 0.6121]
+    huo: [0.7416, 0.7347]
+    lei: [0.8090, 0.8479]
+    dian: [0.8764, 0.7347]
