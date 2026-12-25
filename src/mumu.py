@@ -17,6 +17,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 from enum import Enum
@@ -542,6 +543,71 @@ class TouchController:
                 time.sleep(gap_sec)
 
 
+_DLL_LOAD_LOCK = threading.Lock()
+_DLL_NUL_HANDLE: int | None = None
+
+
+def _load_mumu_dll(dll_path: Path, suppress_native_output: bool = True) -> ctypes.CDLL:
+    """加载 MuMu external_renderer_ipc.dll，并静默其底层静态 CRT 的控制台打印。
+
+    MuMu 官方 IPC DLL 静态链接 MSVC CRT，在 DllMain 初始化时缓存进程的
+    STD_OUTPUT_HANDLE / STD_ERROR_HANDLE，随后在每次触控注入时向 C stdout 打印
+    ``x: ..., rotation: ..., after convert, x_point: ...`` 等调试信息。
+    加载瞬间将标准句柄临时指向 ``NUL`` 再立即恢复，可零开销静默底层刷屏且不影响
+    Python 自身的控制台输出。
+    """
+    if os.name != 'nt' or not suppress_native_output:
+        return ctypes.CDLL(str(dll_path))
+
+    global _DLL_NUL_HANDLE
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.GetStdHandle.argtypes = [wintypes.DWORD]
+    k32.GetStdHandle.restype = wintypes.HANDLE
+    k32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    k32.SetStdHandle.restype = wintypes.BOOL
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+
+    std_out = 0xFFFFFFF5  # STD_OUTPUT_HANDLE (-11)
+    std_err = 0xFFFFFFF4  # STD_ERROR_HANDLE (-12)
+    invalid_handle = ctypes.c_void_p(-1).value
+    generic_write = 0x40000000
+    share_rw = 0x00000001 | 0x00000002
+    open_existing = 3
+
+    with _DLL_LOAD_LOCK:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+        if _DLL_NUL_HANDLE is None:
+            nul = k32.CreateFileW('NUL', generic_write, share_rw, None, open_existing, 0, None)
+            if nul and nul != invalid_handle:
+                _DLL_NUL_HANDLE = int(nul)
+        if _DLL_NUL_HANDLE is None:
+            return ctypes.CDLL(str(dll_path))
+
+        orig_out = k32.GetStdHandle(std_out)
+        orig_err = k32.GetStdHandle(std_err)
+        k32.SetStdHandle(std_out, wintypes.HANDLE(_DLL_NUL_HANDLE))
+        k32.SetStdHandle(std_err, wintypes.HANDLE(_DLL_NUL_HANDLE))
+        try:
+            return ctypes.CDLL(str(dll_path))
+        finally:
+            k32.SetStdHandle(std_out, orig_out)
+            k32.SetStdHandle(std_err, orig_err)
+
+
 class MuMuClient:
     """MuMu Nx / MuMu 12 原生 IPC 连接句柄（单实例显存直采 + 后台触控）。"""
 
@@ -602,7 +668,7 @@ class MuMuClient:
             if self.instance_index not in running_ids and len(running) == 1:
                 self.instance_index = int(running[0].get('index', self.instance_index))
 
-        dll = ctypes.CDLL(str(dll_path))
+        dll = _load_mumu_dll(dll_path, suppress_native_output=True)
         dll.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
         dll.nemu_connect.restype = ctypes.c_int
         dll.nemu_disconnect.argtypes = [ctypes.c_int]

@@ -97,6 +97,12 @@ def package_zip(out_dir: Path) -> Path:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     out_dir = build_onedir()
     package_zip(out_dir)
     return 0

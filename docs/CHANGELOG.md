@@ -16,6 +16,13 @@
   - 新增 `.github/workflows/release.yml`，推送 `v*` 标签后由 GitHub Actions Windows 环境自动测试、打包并发布 Release 压缩包与 `SHA256SUMS.txt`；
   - 升级 `run.bat` 支持源码用户首次双击自动创建 `.venv` 并安装依赖。
 
+### 修复与优化
+- **彻底静默 MuMu 底层 DLL 触控刷屏日志 (`src/mumu.py`, `src/runner.py`)**：
+  - 在加载 `external_renderer_ipc.dll` 瞬间将 Win32 标准输出/错误句柄短暂指向 `NUL` 再恢复，零开销拦截 DLL 静态 CRT 打印的 `x: ..., rotation: ..., after convert, x_point: ...` 冗余刷屏且不影响程序自身命令行输出；
+  - 普通运行模式隐藏「提竿诊断」「蓄力至 60% 用时」等开发期内部日志并将爆发提示精简为中文，完整诊断日志仅在 `--debug` 模式下输出。
+- **修复 GitHub Actions Windows 打包编码异常 (`build_release.py`, `.github/workflows/release.yml`)**：
+  - 统一 `build_release.py` 输出为 UTF-8 并在工作流设置 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`，解决云端 `cp1252` 环境打印中文触发 `UnicodeEncodeError` 的问题。
+
 ## 2026-12-25 — v0.1.4 开源发布整理
 
 ### 变更

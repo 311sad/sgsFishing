@@ -117,6 +117,7 @@ class FishingRunner:
         self._stream_alive_fn = stream_alive_fn
         self.resolution = resolution
         self.log = log
+        self._verbose = bool(config.debug.show_window)
         self.on_adaptive_update = on_adaptive_update
         self.stats = stats if stats is not None else SessionStats()
 
@@ -433,7 +434,8 @@ class FishingRunner:
                         self.timer.wait(0.002)
                         continue
                     self.touch.click_rel(self.cfg.coords['reel'])
-                    self.log(f'提竿诊断 帧龄 {age * 1000:.0f}ms，跳过旧帧 {stale_skips} 次 | {tracker.summary(click_t)}')
+                    if self._verbose:
+                        self.log(f'提竿诊断 帧龄 {age * 1000:.0f}ms，跳过旧帧 {stale_skips} 次 | {tracker.summary(click_t)}')
                     if aiming and snap is not None:
                         y_actual = snap['pointer'] + snap['speed'] * (age + self.hook_latency)
                         decision = 'top' if y_actual < snap['bull0'] else 'bottom' if y_actual > snap['bull1'] else 'perfect'
@@ -490,7 +492,8 @@ class FishingRunner:
                 if hs.frame_time > 0 and (time.perf_counter() - hs.frame_time) > 3.0:
                     return 'stale_timeout'
                 self.touch.click_rel(self.cfg.coords['reel'])
-                self.log('提竿超时兜底 | ' + tracker.summary(now))
+                if self._verbose:
+                    self.log('提竿超时兜底 | ' + tracker.summary(now))
                 return '超时兜底提竿'
 
             wait = 0.002
@@ -616,7 +619,8 @@ class FishingRunner:
                             self._fight_high_min = float(force)
                     if not ramp_logged and 0.60 <= force < 0.99:
                         ramp_logged = True
-                        self.log(f'蓄力至 60% 用时 {t - start:.2f}s（点击 {self.ctl.n_clicks} 次）')
+                        if self._verbose:
+                            self.log(f'蓄力至 60% 用时 {t - start:.2f}s（点击 {self.ctl.n_clicks} 次）')
 
             if fighting:
                 ended_since = None
@@ -669,9 +673,12 @@ class FishingRunner:
                         self.cfg.coords['reel'], Direction.UP, burst_dist, step_length=16, step_delay=0.008
                     )
                     self.ctl.disturb_t = time.perf_counter()
-                    self.log(
-                        f'触发爆发！(burst={burst:.2f}, force={force:.2f}, marker={self.analyzer.marker or 0.0:.2f})'
-                    )
+                    if self._verbose:
+                        self.log(
+                            f'触发爆发！(burst={burst:.2f}, force={force:.2f}, marker={self.analyzer.marker or 0.0:.2f})'
+                        )
+                    else:
+                        self.log('触发爆发收线！')
                     self.timer.wait(0.06)
                 else:
                     if self.ctl.allow(t, eff_ceiling=eff_ceiling):

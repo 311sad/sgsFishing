@@ -12,6 +12,9 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,6 +40,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           python build_release.py
+          Remove-Item -Path "release\SHA256SUMS.txt" -ErrorAction SilentlyContinue
           Get-ChildItem release\*.zip | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
             "$hash  $($_.Name)" | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8 -Append
@@ -67,9 +71,17 @@ jobs:
           $notesFile = "release\release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8
 
-          gh release view $env:TAG_NAME 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG_NAME *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
             gh release upload $env:TAG_NAME $zip $sha --clobber
           } else {
             gh release create $env:TAG_NAME $zip $sha --title "sgsFishing $env:TAG_NAME" --notes-file $notesFile
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release command failed with exit code $LASTEXITCODE"
           }

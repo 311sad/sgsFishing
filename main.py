@@ -304,7 +304,7 @@ def run_selfcheck(cfg: AppConfig) -> int:
 
 
 def print_shortcut_banner(cfg: AppConfig, debug_enabled: bool) -> None:
-    mode_tip = '全局生效（切窗也可按空格）' if cfg.hotkey.global_mode else '当前窗口聚焦生效（防切窗打字误触）'
+    mode_tip = '全局生效，切窗也可按空格' if cfg.hotkey.global_mode else '当前窗口聚焦生效，防切窗打字误触'
     max_casts_tip = '不限' if cfg.fishing.max_casts <= 0 else f'{cfg.fishing.max_casts} 竿'
     bait_tip = '开' if cfg.fishing.auto_switch_bait else '关'
     print('------------------------------------------------------------------')
