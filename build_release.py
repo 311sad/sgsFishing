@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import zipfile
 from pathlib import Path
 
 from main import APP_VERSION
+
+RELEASE_VERSION = os.environ.get('RELEASE_TAG', '').strip() or APP_VERSION
 
 ROOT = Path(__file__).resolve().parent
 DIST_DIR = ROOT / 'dist'
@@ -75,7 +78,7 @@ def build_onedir() -> Path:
 
 def package_zip(out_dir: Path) -> Path:
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
-    zip_path = RELEASE_DIR / f'{APP_NAME}-{APP_VERSION}-win64.zip'
+    zip_path = RELEASE_DIR / f'{APP_NAME}-{RELEASE_VERSION}-win64.zip'
     if zip_path.exists():
         zip_path.unlink()
 

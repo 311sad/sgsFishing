@@ -13,6 +13,7 @@
 - **PyInstaller 免安装压缩包构建 (`build_release.py`, `requirements-build.txt`, `src/config.py`, `src/vision/common.py`)**：
   - 分离只读打包资产目录（`sys._MEIPASS/assets`）与可写运行目录（`.exe` 同级目录存放 `config.yaml` 与 `adaptive_state.yaml`）；
   - 新增 `build_release.py` 构建 `--onedir` 免安装目录并输出 `release/sgsFishing-v0.1.5-win64.zip`；
+  - 新增 `.github/workflows/release.yml`，推送 `v*` 标签后由 GitHub Actions Windows 环境自动测试、打包并发布 Release 压缩包与 `SHA256SUMS.txt`；
   - 升级 `run.bat` 支持源码用户首次双击自动创建 `.venv` 并安装依赖。
 
 ## 2026-12-25 — v0.1.4 开源发布整理
